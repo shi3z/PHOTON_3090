@@ -289,32 +289,65 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int instruction_start = rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
     int archived = archive;
     int copied = 0;
+    // The token segments after the parent prefix go to the local session in one append, together with the
+    // current tokens the caller adds: every append is a full pass over the expert weights.
+    std::vector<llama_token> pending;
     const auto apply_parent = [&](bool rollover) {
         local.reset();
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
         }
         local.prefill_latents(hierarchy.condition(coarse.hidden()), true, false);
-        if (!turn.prefix.empty()) {
-            local.append(turn.prefix.data(), turn.prefix.size());
-        }
+        pending.assign(turn.prefix.begin(), turn.prefix.end());
         const int search_end = rollover ? std::min(archived,instruction_start) : archived;
         const auto recovered = recall.retrieve_records(search_end);
-        if (!recovered.empty()) {
-            local.append(recovered.data(), recovered.size());
-        }
+        pending.insert(pending.end(), recovered.begin(), recovered.end());
         if (rollover && archived > instruction_start) {
-            local.append(prompt.data() + instruction_start, archived - instruction_start);
+            pending.insert(pending.end(), prompt.begin() + instruction_start, prompt.begin() + archived);
         }
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
+    const auto append_pending = [&](const std::vector<llama_token> & tail) {
+        pending.insert(pending.end(), tail.begin(), tail.end());
+        if (!pending.empty()) {
+            local.append(pending.data(), pending.size());
+        }
+        pending.clear();
+    };
 
+    // The chunk summaries are independent: compute them on several threads, then feed the coarse session
+    // in the same batches and order as one by one.
+    std::vector<std::vector<float>> summaries(complete);
+    std::vector<int> starts_at(complete + 1, 0);
+    for (int i = 0; i < complete; ++i) {
+        starts_at[i + 1] = starts_at[i] + ((i == 0 && partial) ? partial : chunk);
+    }
+    const auto summarize_range = [&](int first, int step) {
+        for (int i = first; i < complete; i += step) {
+            summaries[i] = hierarchy.summarize(weights, prompt.data() + starts_at[i], starts_at[i + 1] - starts_at[i]);
+        }
+    };
+    // PHOTON_SUMMARY_THREADS overrides the thread count; 1 summarizes on the calling thread only
+    const char * threads_env = std::getenv("PHOTON_SUMMARY_THREADS");
+    const int n_threads = threads_env ? std::atoi(threads_env)
+                                    : static_cast<int>(std::thread::hardware_concurrency());
+    const int workers = weights.prepare_parallel() ? std::min<int>(complete, std::clamp<int>(n_threads, 1, 16)) : 1;
+    if (workers > 1) {
+        std::vector<std::thread> pool;
+        for (int t = 1; t < workers; ++t) {
+            pool.emplace_back(summarize_range, t, workers);
+        }
+        summarize_range(0, workers);
+        for (auto & thread : pool) {
+            thread.join();
+        }
+    } else {
+        summarize_range(0, 1);
+    }
     std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
-    for (int offset = 0, i = 0; offset < archive; ++i) {
-        const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
-        offset += count;
+    for (int i = 0; i < complete; ++i) {
+        latents.push_back(std::move(summaries[i]));
         if (i + 1 == complete || latents.size() == prefill_batch) {
             coarse.prefill_latents(latents, i + 1 == complete);
             latents.clear();
@@ -327,9 +360,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // original token embeddings. Later chunks receive only P(prefix) and
     // their own tokens, including during generation.
     std::vector<llama_token> current(prompt.begin() + archive, prompt.end());
-    if (!current.empty()) {
-        local.append(current.data(), current.size());
-    }
+    append_pending(current);
     local.synchronize();
     const auto prefilled = Clock::now();
     std::vector<llama_token> tokens;
@@ -373,9 +404,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             current.erase(current.begin(), current.begin() + consumed);
             archived = std::min(length, archived + consumed);
             apply_parent(true);
-            if (!current.empty()) {
-                local.append(current.data(), static_cast<int>(current.size()));
-            }
+            append_pending(current);
         } else {
             local.step(token);
         }

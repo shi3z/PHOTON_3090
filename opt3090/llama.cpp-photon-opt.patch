@@ -1,0 +1,442 @@
+diff --git a/ggml/src/ggml-cuda/inkling2.cu b/ggml/src/ggml-cuda/inkling2.cu
+index 53df40a7b..0a061cab9 100644
+--- a/ggml/src/ggml-cuda/inkling2.cu
++++ b/ggml/src/ggml-cuda/inkling2.cu
+@@ -322,6 +322,140 @@ static __global__ void depth_mix_f32(
+     }
+ }
+ 
++// depth_mix_f32 with VEC = 4 for n == block_size*4*ITER and B <= MAXR: the same per-thread chunks, accumulation order and
++// reductions, so the result is bit-identical, but every load of both passes is issued up front and kept in registers,
++// so one load latency instead of 2*ITER sequential ones and no second read of the stack
++template <int block_size, int ITER, int MAXR>
++static __global__ void depth_mix_f32_cached(
++        const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
++        const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
++        const bool norm_cur, const float eps, const float scale) {
++    ggml_cuda_pdl_lc();
++    constexpr int NW = block_size/WARP_SIZE;
++
++    const int q    = blockIdx.x;
++    const int t    = blockIdx.y;
++    const int tid  = threadIdx.x;
++    const int lane = tid % WARP_SIZE;
++    const int warp = tid / WARP_SIZE;
++
++    const float * qv = query + q*query_s1;
++    const float * st = stack + t*stack_s2;
++    const float * xc = cur   + t*cur_s1;
++
++    float qi[ITER][4], xi[ITER][4], si[ITER][MAXR][4];
++
++    ggml_cuda_pdl_sync();
++
++#pragma unroll
++    for (int k = 0; k < ITER; ++k) {
++        const int i = (tid + k*block_size)*4;
++        depth_mix_load(qi[k], qv + i);
++        depth_mix_load(xi[k], xc + i);
++#pragma unroll
++        for (int r = 0; r < MAXR; ++r) {
++            if (r < B) {
++                depth_mix_load(si[k][r], st + r*stack_s1 + i);
++            }
++        }
++    }
++
++    // [0, MAXR): the stack rows, MAXR: cur, MAXR + 1: the sum of squares of cur
++    float acc[MAXR + 2];
++#pragma unroll
++    for (int r = 0; r < MAXR + 2; ++r) {
++        acc[r] = 0.0f;
++    }
++#pragma unroll
++    for (int k = 0; k < ITER; ++k) {
++#pragma unroll
++        for (int r = 0; r < MAXR; ++r) {
++            if (r < B) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    acc[r] += si[k][r][j]*qi[k][j];
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            acc[MAXR]     += xi[k][j]*qi[k][j];
++            acc[MAXR + 1] += xi[k][j]*xi[k][j];
++        }
++    }
++
++    __shared__ float s_acc[NW][MAXR + 2];
++#pragma unroll
++    for (int r = 0; r < MAXR + 2; ++r) {
++        if (r < B || r >= MAXR) {
++            acc[r] = warp_reduce_sum(acc[r]);
++            if (lane == 0) {
++                s_acc[warp][r] = acc[r];
++            }
++        }
++    }
++    __syncthreads();
++#pragma unroll
++    for (int r = 0; r < MAXR + 2; ++r) {
++        if (r < B || r >= MAXR) {
++            acc[r] = 0.0f;
++#pragma unroll
++            for (int w = 0; w < NW; ++w) {
++                acc[r] += s_acc[w][r];
++            }
++        }
++    }
++
++    const float sc = norm_cur ? rsqrtf(acc[MAXR + 1]/n + eps) : 1.0f;
++
++    float mx = scale*(sc*acc[MAXR]);
++#pragma unroll
++    for (int r = 0; r < MAXR; ++r) {
++        if (r < B) {
++            acc[r] = scale*acc[r];
++            mx = fmaxf(mx, acc[r]);
++        }
++    }
++
++    float p_cur = expf(scale*(sc*acc[MAXR]) - mx);
++    float sum = 0.0f;
++#pragma unroll
++    for (int r = 0; r < MAXR; ++r) {
++        if (r < B) {
++            acc[r] = expf(acc[r] - mx);
++            sum += acc[r];
++        }
++    }
++    sum += p_cur;
++
++    const float inv = 1.0f/sum;
++#pragma unroll
++    for (int r = 0; r < MAXR; ++r) {
++        acc[r] *= inv;
++    }
++    p_cur *= inv*sc;
++
++#pragma unroll
++    for (int k = 0; k < ITER; ++k) {
++        const int i = (tid + k*block_size)*4;
++        float o[4] = {0.0f};
++#pragma unroll
++        for (int r = 0; r < MAXR; ++r) {
++            if (r < B) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    o[j] += acc[r]*si[k][r][j];
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            o[j] += p_cur*xi[k][j];
++        }
++        depth_mix_store<4>(dst + ((int64_t) t*n + i)*Q + q, o, Q);
++    }
++}
++
+ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
+     const int64_t n = cur->ne[0];
+@@ -341,6 +475,9 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
+         ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
+     auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
++    if (use_vec4 && n == 3*4*block_size && B <= 8) {
++        kernel = depth_mix_f32_cached<block_size, 3, 8>;
++    }
+ 
+     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+     ggml_cuda_kernel_launch(kernel, params,
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3c9060a69..15d99e1e9 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -975,6 +975,180 @@ static __global__ void mul_mat_vec_q(
+     }
+ }
+ 
++static constexpr __host__ __device__ int mmvq_flat_gcd(int a, int b) {
++    return b == 0 ? a : mmvq_flat_gcd(b, a % b);
++}
++
++// NVFP4 MUL_MAT_ID for one token, small K: a warp takes R consecutive rows of one expert as one flat range of HB*R
++// half blocks, so every lane gets the same number of half blocks and no lane is idle in the last K step.
++// All weight loads of a lane are issued before the dot products. The math per half block is vec_dot_nvfp4_q8_1.
++template <int HB, int nwarps, int M>
++__launch_bounds__(nwarps*WARP_SIZE, 1)
++static __global__ void mul_mat_vec_nvfp4_id_flat(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_scale, float * dst_ptr,
++        const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
++    constexpr int R     = M * WARP_SIZE / mmvq_flat_gcd(HB, WARP_SIZE);
++    constexpr int ITEMS = HB*R/WARP_SIZE;
++    static_assert(HB*R % WARP_SIZE == 0, "flat range must split evenly over the warp");
++
++    const block_nvfp4 * GGML_CUDA_RESTRICT x  = (const block_nvfp4 *) vx_ptr;
++    const block_q8_1  * GGML_CUDA_RESTRICT y0 = (const block_q8_1 *) vy_ptr;
++    const int32_t     * GGML_CUDA_RESTRICT ids = ids_ptr;
++
++    const int lane = threadIdx.x;
++    const int row0 = (blockIdx.x*nwarps + threadIdx.y)*R;
++    const uint32_t channel_dst = blockIdx.y;
++
++    ggml_cuda_pdl_sync();
++    const uint32_t channel_x = ids[channel_dst];
++    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
++
++    const block_nvfp4 * xr = x + channel_x*stride_channel_x + row0*stride_row_x;
++    const block_q8_1  * y  = y0 + channel_y*stride_channel_y;
++
++    int     qs[ITEMS][4];
++    uint8_t ds[ITEMS][2];
++#pragma unroll
++    for (int k = 0; k < ITEMS; ++k) {
++        const int u  = lane + k*WARP_SIZE;
++        const int r  = u / HB;
++        const int hb = u % HB;
++        const block_nvfp4 * b = xr + r*stride_row_x + hb/2;
++        const int h = hb & 1;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            qs[k][l] = get_int_b4(b->qs, 4*h + l);
++        }
++        ds[k][0] = b->d[2*h + 0];
++        ds[k][1] = b->d[2*h + 1];
++    }
++
++    float tmp[R] = {0.0f};
++#pragma unroll
++    for (int k = 0; k < ITEMS; ++k) {
++        const int u  = lane + k*WARP_SIZE;
++        const int r  = u / HB;
++        const int hb = u % HB;
++        const int h  = hb & 1;
++        const block_q8_1 * bq8 = y + (hb/2)*(QK_NVFP4/QK8_1) + h;
++        float sum = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int2 v0 = get_int_from_table_16(qs[k][2*i + 0], kvalues_mxfp4);
++            const int2 v1 = get_int_from_table_16(qs[k][2*i + 1], kvalues_mxfp4);
++            const int i8 = i << 2;
++            int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
++            sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
++            sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
++            sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
++            const float d = ggml_cuda_ue4m3_to_fp32(ds[k][i]) * __low2float(bq8->ds);
++            sum += d * float(sumi);
++        }
++#pragma unroll
++        for (int j = 0; j < R; ++j) {
++            tmp[j] += r == j ? sum : 0.0f;
++        }
++    }
++
++    const float scale = x_scale ? x_scale[channel_x] : 1.0f;
++    float * dst = dst_ptr + channel_dst*stride_channel_dst + row0;
++#pragma unroll
++    for (int j = 0; j < R; ++j) {
++        const float v = warp_reduce_sum(tmp[j]);
++        if (lane == j) {
++            dst[j] = v*scale;
++        }
++    }
++}
++
++// Q8_0 x one column: a warp copies R whole rows to shared memory with 16 byte loads (a 34 byte block allows only
++// 2 byte global loads), then each lane takes the same number of 8 byte units from the flat range of R rows.
++// The math per unit is vec_dot_q8_0_q8_1 with vdr 2. Rows must be contiguous and R rows a multiple of 16 bytes.
++template <int U, int nwarps>
++__launch_bounds__(nwarps*WARP_SIZE, 1)
++static __global__ void mul_mat_vec_q8_0_rows(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr, const uint32_t nrows_x,
++        const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
++    constexpr int R         = WARP_SIZE / mmvq_flat_gcd(U, WARP_SIZE);
++    constexpr int ITEMS     = U*R/WARP_SIZE;
++    constexpr int ROW_BYTES = (U/4)*sizeof(block_q8_0);
++    constexpr int NV        = R*ROW_BYTES/16;
++    constexpr int LOADS     = (NV + WARP_SIZE - 1)/WARP_SIZE;
++    static_assert(U % 4 == 0 && R*ROW_BYTES % 16 == 0, "rows must fill whole 16 byte vectors");
++
++    // one spare vector per warp: the last unit reads up to 3 bytes past its row
++    __shared__ uint4 rows[nwarps][NV + 1];
++
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++    const uint32_t row0 = (blockIdx.x*nwarps + warp)*R;
++    const uint32_t channel_dst = blockIdx.y;
++
++    ggml_cuda_pdl_sync();
++    if (row0 >= nrows_x) {
++        return;
++    }
++    const uint32_t channel_x = ids_ptr ? ids_ptr[channel_dst] : channel_dst;
++    const uint32_t channel_y = ids_ptr ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
++
++    const uint4 * src = (const uint4 *) ((const block_q8_0 *) vx_ptr + (size_t) channel_x*stride_channel_x + (size_t) row0*stride_row_x);
++    uint4 v[LOADS];
++#pragma unroll
++    for (int k = 0; k < LOADS; ++k) {
++        if (lane + k*WARP_SIZE < NV) {
++            v[k] = src[lane + k*WARP_SIZE];
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < LOADS; ++k) {
++        if (lane + k*WARP_SIZE < NV) {
++            rows[warp][lane + k*WARP_SIZE] = v[k];
++        }
++    }
++    __syncwarp();
++
++    const char       * s = (const char *) rows[warp];
++    const block_q8_1 * y = (const block_q8_1 *) vy_ptr + channel_y*stride_channel_y;
++
++    float tmp[R] = {0.0f};
++#pragma unroll
++    for (int k = 0; k < ITEMS; ++k) {
++        const int u = lane + k*WARP_SIZE;
++        const int r = u / U;
++        const int w = u % U;
++        const int b = w / 4;
++        const int p = w % 4;
++
++        const int off  = r*ROW_BYTES + b*(int) sizeof(block_q8_0);
++        const int qoff = off + 2 + 8*p;
++        const int * a  = (const int *) (s + (qoff & ~3));
++        const int sh   = (qoff & 3)*8;
++        const int x0 = __funnelshift_r(a[0], a[1], sh);
++        const int x1 = __funnelshift_r(a[1], a[2], sh);
++        const float d = __half2float(*(const half *) (s + off));
++
++        const block_q8_1 * bq8 = y + b;
++        int sumi = ggml_cuda_dp4a(x0, get_int_b4(bq8->qs, 2*p + 0), 0);
++        sumi = ggml_cuda_dp4a(x1, get_int_b4(bq8->qs, 2*p + 1), sumi);
++        const float val = d*__low2float(bq8->ds) * ((float) sumi);
++#pragma unroll
++        for (int j = 0; j < R; ++j) {
++            tmp[j] += r == j ? val : 0.0f;
++        }
++    }
++
++    float * dst = dst_ptr + channel_dst*stride_channel_dst + row0;
++#pragma unroll
++    for (int j = 0; j < R; ++j) {
++        const float sum = warp_reduce_sum(tmp[j]);
++        if (lane == j) {
++            dst[j] = sum;
++        }
++    }
++}
++
+ // Dedicated MoE multi-token kernel.
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+@@ -1310,6 +1484,77 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return;
+     }
+ 
++    if constexpr (type == GGML_TYPE_Q8_0) {
++        // opt-in: a different summation order than mul_mat_vec_q, so the results are not bit-identical
++        static const bool rows_enabled = [] {
++            const char * env = getenv("GGML_CUDA_Q8_0_ROWS");
++            return env != nullptr && atoi(env) != 0;
++        }();
++        const bool plain = fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++                           fusion.shared_up == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
++        const bool layout = stride_row_x == ncols_x/qk && (uintptr_t) vx % 16 == 0 &&
++                            (nchannels_dst == 1 || (stride_channel_x*sizeof(block_q8_0)) % 16 == 0);
++        if (rows_enabled && ncols_dst == 1 && plain && layout && nsamples_dst == 1 && (has_ids || nchannels_dst == 1) &&
++                GGML_CUDA_CC_IS_NVIDIA(cc) && warp_size == WARP_SIZE && nrows_x <= 65536) {
++            constexpr int nwarps = 4;
++            const auto launch_rows = [&](auto u_tag) {
++                constexpr int U = decltype(u_tag)::value;
++                constexpr int R = WARP_SIZE / mmvq_flat_gcd(U, WARP_SIZE);
++                if (nrows_x % R != 0) {
++                    return false;
++                }
++                const dim3 block_nums((nrows_x + R*nwarps - 1) / (R*nwarps), nchannels_dst, 1);
++                const dim3 block_dims(WARP_SIZE, nwarps, 1);
++                const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_q8_0_rows<U, nwarps>, launch_params,
++                    vx, vy, ids, dst, (uint32_t) nrows_x, nchannels_y_fd, (uint32_t) stride_row_x,
++                    (uint32_t) stride_channel_x, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst);
++                return true;
++            };
++            if (ncols_x == 1152 && has_ids && launch_rows(std::integral_constant<int, 144>{})) {
++                return;
++            }
++            // measured on RTX 3090: faster for experts and for wide dense K = 2304, not for K = 3072 or narrow dense
++            if (ncols_x == 2304 && (has_ids || nrows_x >= 2048) && launch_rows(std::integral_constant<int, 288>{})) {
++                return;
++            }
++        }
++    }
++
++    if constexpr (type == GGML_TYPE_NVFP4) {
++        static const bool flat_enabled = [] {
++            const char * env = getenv("GGML_CUDA_NVFP4_FLAT");
++            return env == nullptr || atoi(env) != 0;
++        }();
++        const bool plain = fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++                           fusion.shared_up == nullptr && fusion.gate_scale == nullptr;
++        if (flat_enabled && has_ids && ncols_dst == 1 && plain && nsamples_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && warp_size == WARP_SIZE) {
++            // 4 warps, one row group per warp: best of nwarps 1/2/4/8 and 1/2 row groups measured on RTX 3090
++            const auto launch_flat = [&](auto hb_tag) {
++                constexpr int HB     = decltype(hb_tag)::value;
++                constexpr int nwarps = 4;
++                constexpr int M      = 1;
++                constexpr int R      = M * WARP_SIZE / mmvq_flat_gcd(HB, WARP_SIZE);
++                if (nrows_x % (R*nwarps) != 0) {
++                    return false;
++                }
++                const dim3 block_nums(nrows_x / (R*nwarps), nchannels_dst, 1);
++                const dim3 block_dims(WARP_SIZE, nwarps, 1);
++                const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_nvfp4_id_flat<HB, nwarps, M>, launch_params,
++                    vx, vy, ids, (const float *) fusion.x_scale, dst, nchannels_y_fd, (uint32_t) stride_row_x,
++                    (uint32_t) stride_channel_x, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst);
++                return true;
++            };
++            if (blocks_per_row_x == 18 && launch_flat(std::integral_constant<int, 36>{})) {
++                return;
++            }
++            if (blocks_per_row_x == 36 && launch_flat(std::integral_constant<int, 72>{})) {
++                return;
++            }
++        }
++    }
++
+     switch (ncols_dst) {
+         case 1: {
+             // static, else MSVC lambda capture breaks the constexpr uses below
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ddcba7a11..04b24f25f 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13893,6 +13893,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+ 
++    // one token mat-vec at Inkling2 shapes: Q8_0 dense rows and Q8_0 / NVFP4 experts
++    for (int64_t k : {1152, 2304, 3072}) {
++        for (int64_t m : {384, 1024, 2304, 3072}) {
++            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
++        }
++    }
++    for (int64_t k : {1152, 2304}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, 2304, 1, k));
++        for (int scale_gran : {0, 1}) {
++            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, 1, k, 0, false, false, scale_gran));
++        }
++    }
++
+     // small K at batch > 8, e.g. LoRA B matrices with K = rank
+     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int64_t k : {16, 32, 48}) {

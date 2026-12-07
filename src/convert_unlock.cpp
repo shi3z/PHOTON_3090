@@ -24,6 +24,12 @@
 #include <unordered_map>
 #include <vector>
 #include <regex>
+#include <thread>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -104,11 +110,46 @@ public:
                     {"tensor_count", gguf_get_n_tensors(header.get())},
                     {"embedding_type", ggml_type_name(embedding_type)},
                     {"embedding_offset", offset}, {"embedding_rows", rows}};
+#ifndef _WIN32
+        // read-only map of the embedding rows: lookups need no file position, so threads can share them
+        const int fd = ::open(this->path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            void * data = ::mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
+            ::close(fd);
+            if (data != MAP_FAILED) {
+                mapped = static_cast<const char *>(data);
+                mapped_size = file_size;
+            }
+        }
+#endif
     }
+
+    ~Weights() {
+#ifndef _WIN32
+        if (mapped) {
+            ::munmap(const_cast<char *>(mapped), mapped_size);
+        }
+#endif
+    }
+
+    Weights(const Weights &) = delete;
+    Weights & operator=(const Weights &) = delete;
 
 
     std::vector<float> embedding(llama_token token) {
         require(token >= 0 && token < rows, "token outside the GGUF embedding table");
+        if (mapped) {
+            const char * encoded = mapped + offset + row_bytes * token;
+            std::vector<float> result(width);
+            if (embedding_type == GGML_TYPE_F32) {
+                std::memcpy(result.data(), encoded, row_bytes);
+            } else {
+                const auto convert = ggml_get_type_traits(embedding_type)->to_float;
+                require(convert != nullptr, "unsupported token embedding quantization");
+                convert(encoded, result.data(), width);
+            }
+            return result;
+        }
         file.seekg(offset + row_bytes * token);
         std::vector<char> encoded(row_bytes);
         require(bool(file.read(encoded.data(), encoded.size())), "could not read token embedding");
@@ -123,8 +164,34 @@ public:
         return result;
     }
 
+    // Load the normalization once. After this, normalized_embedding() is safe to call from several threads
+    // when the file is mapped.
+    bool prepare_parallel() {
+        if (inkling_input) {
+            load_embedding_norm();
+        }
+        return mapped != nullptr;
+    }
+
     std::vector<float> normalized_embedding(llama_token token) {
         if (!inkling_input) return embedding(token);
+        load_embedding_norm();
+        auto row = embedding(token);
+        const double squared = std::inner_product(row.begin(), row.end(), row.begin(), 0.0);
+        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
+        for (int column = 0; column < width; ++column) {
+            row[column] = row[column] * inverse_rms * embedding_norm[column];
+        }
+        return row;
+    }
+
+    fs::path path;
+    int width = 0;
+    bool token_conditioned = false;
+    json identity;
+
+private:
+    void load_embedding_norm() {
         if (embedding_norm.empty()) {
             std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
                 gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
@@ -151,22 +218,11 @@ public:
             require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
                     "invalid source token normalization epsilon");
         }
-        auto row = embedding(token);
-        const double squared = std::inner_product(row.begin(), row.end(), row.begin(), 0.0);
-        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
-        for (int column = 0; column < width; ++column) {
-            row[column] = row[column] * inverse_rms * embedding_norm[column];
-        }
-        return row;
     }
 
-    fs::path path;
-    int width = 0;
-    bool token_conditioned = false;
-    json identity;
-
-private:
     bool inkling_input = false;
+    const char * mapped = nullptr;
+    size_t mapped_size = 0;
     std::ifstream file;
     std::vector<float> embedding_norm;
     float embedding_epsilon = 0.0f;
@@ -198,6 +254,30 @@ static Model load_model(const fs::path & path, bool cuda, int gpu_layers = -1) {
     Model model(llama_model_load_from_file(path.u8string().c_str(), params), llama_model_free);
     require(bool(model), "llama.cpp could not load the original Unlock model");
     return model;
+}
+
+// The same index as std::max_element, which skips NaN except a NaN first element.
+// Eight running maxima, so the compiler can vectorize the scan.
+static const float * first_max(const float * begin, const float * end) {
+    const size_t n = end - begin;
+    if (n == 0 || begin[0] != begin[0]) {
+        return begin;
+    }
+    float m[8] = {begin[0], begin[0], begin[0], begin[0], begin[0], begin[0], begin[0], begin[0]};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            m[j] = begin[i + j] > m[j] ? begin[i + j] : m[j];
+        }
+    }
+    for (; i < n; ++i) {
+        m[0] = begin[i] > m[0] ? begin[i] : m[0];
+    }
+    float best = m[0];
+    for (int j = 1; j < 8; ++j) {
+        best = m[j] > best ? m[j] : best;
+    }
+    return std::find(begin, end, best);
 }
 
 class Session {
@@ -392,7 +472,7 @@ public:
         if (sampler) {
             return llama_sampler_sample(sampler, ctx.get(), output_index);
         }
-        const auto * best = std::max_element(logits, logits + vocabulary);
+        const auto * best = first_max(logits, logits + vocabulary);
         require(std::isfinite(*best), "model returned a non-finite logit");
         return static_cast<llama_token>(best - logits);
     }
